@@ -311,11 +311,11 @@ function initTables() {
 }
 
 // ------------------------------------------------------------------ search
-// Node budget per cube. Tuned so ten cubes finish far inside the 60 s wall
-// on one CPU; the search counts nodes, never the clock.
-const NODES_PER_CUBE = 10000000;
+// Node budget per cube per axis. Tuned so ten cubes finish far inside the
+// 60 s wall on one CPU; the search counts nodes, never the clock.
+const NODES_PER_AXIS = 5000000;
 
-function solveCube(cube) {
+function solveCube(cube, budget) {
   initTables();
   const flip0 = flipOf(cube), twist0 = twistOf(cube), frtobr0 = frtobrOf(cube);
   const slice0 = (frtobr0 / N_SLICE24) | 0;
@@ -405,19 +405,93 @@ function solveCube(cube) {
   // solution, then keeps looking for shorter ones while nodes remain.
   // Fall back to longer caps so that a solution is always produced
   // (two-phase always finds one below 24 fast).
-  let moves = search(22, NODES_PER_CUBE);
-  if (moves === null) moves = search(24, 2000000);
-  if (moves === null) moves = search(26, 2000000);
+  let moves = search(22, budget);
+  if (moves === null) moves = search(24, 1000000);
+  if (moves === null) moves = search(26, 1000000);
   return moves ?? [];
+}
+
+// ------------------------------------------------------------------ three axes
+// The two-phase search treats the U/D axis specially, so the same cube can
+// yield different solution lengths when solved with R/L or F/B as the
+// phase-1 axis. Solving the cube under the three whole-cube rotations that
+// cycle the axes and keeping the shortest solution is worth about half a
+// move on average. A rotation relabels the 54-letter facelet string (faces
+// move as blocks, letters follow the face they came from); a solution of
+// the rotated cube maps back move by move (a rotation preserves the
+// clockwise sense, so powers are unchanged).
+const FACE_NORMALS = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
+function faceletPos(f, r, c) {
+  const t = (v, a, b) => (v === 0 ? a : v === 2 ? b : 0);
+  switch (f) {
+    case 0: return [t(c, -1, 1), 1, t(r, -1, 1)];   // U: row 0 is the B side
+    case 1: return [1, t(r, 1, -1), t(c, 1, -1)];   // R: col 0 is the F side
+    case 2: return [t(c, -1, 1), t(r, 1, -1), 1];   // F
+    case 3: return [t(c, -1, 1), -1, t(r, 1, -1)];  // D: row 0 is the F side
+    case 4: return [-1, t(r, 1, -1), t(c, -1, 1)];  // L: col 0 is the B side
+    default: return [t(c, 1, -1), t(r, 1, -1), -1]; // B: col 0 is the R side
+  }
+}
+// (perm54, letterMap) for a rotation given as a 3x3 matrix.
+function rotationTables(M) {
+  const keyOf = (p, n) => p.join(',') + '|' + n.join(',');
+  const lookup = new Map();
+  for (let f = 0; f < 6; f++) for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+    lookup.set(keyOf(faceletPos(f, r, c), FACE_NORMALS[f]), f * 9 + r * 3 + c);
+  }
+  const mul = (v) => [
+    M[0][0] * v[0] + M[0][1] * v[1] + M[0][2] * v[2],
+    M[1][0] * v[0] + M[1][1] * v[1] + M[1][2] * v[2],
+    M[2][0] * v[0] + M[2][1] * v[1] + M[2][2] * v[2],
+  ];
+  const perm = new Array(54), letterMap = {};
+  for (let f = 0; f < 6; f++) for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+    const i = f * 9 + r * 3 + c;
+    perm[i] = lookup.get(keyOf(mul(faceletPos(f, r, c)), mul(FACE_NORMALS[f])));
+  }
+  for (let f = 0; f < 6; f++) {
+    const n2 = mul(FACE_NORMALS[f]);
+    const f2 = FACE_NORMALS.findIndex((n) => n[0] === n2[0] && n[1] === n2[1] && n[2] === n2[2]);
+    letterMap[FACES[f]] = FACES[f2];
+  }
+  const inv = {};
+  for (const k of Object.keys(letterMap)) inv[letterMap[k]] = k;
+  return { perm, letterMap, inv };
+}
+// Identity, R->U (about F), F->U (about R): the three phase-1 axes.
+const AXES = [
+  null,
+  rotationTables([[0, -1, 0], [1, 0, 0], [0, 0, 1]]),
+  rotationTables([[1, 0, 0], [0, 0, 1], [0, -1, 0]]),
+];
+function relabel(str, t) {
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[t.perm[i]] = t.letterMap[str[i]];
+  return out.join('');
+}
+function mapMovesBack(moves, inv) {
+  return moves.map((m) => FACES.indexOf(inv[FACES[(m / 3) | 0]]) * 3 + (m % 3));
+}
+// Solves the cube under all three axes and keeps the shortest solution.
+function solveWithAxes(facelets) {
+  let best = null;
+  for (const ax of AXES) {
+    const s = ax === null ? facelets : relabel(facelets, ax);
+    const cube = fromFacelets(s);
+    if (cube === null) throw new Error('cube.txt names no cube');
+    const moves = solveCube(cube, NODES_PER_AXIS);
+    const back = ax === null ? moves : mapMovesBack(moves, ax.inv);
+    if (best === null || back.length < best.length) best = back;
+  }
+  return best ?? [];
 }
 
 // ------------------------------------------------------------------ driver
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
-  const cube = fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
-  if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-  const moves = solveCube(cube);
+  const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
+  const moves = solveWithAxes(facelets);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), moves.map((m) => MOVE_NAME[m]).join(' ') + '\n');
 }
